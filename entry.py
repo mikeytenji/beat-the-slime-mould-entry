@@ -30,15 +30,15 @@ except Exception:  # pragma: no cover - final machine has numba
         return f if f is not None else (lambda g: g)
 
 # --- tunables -------------------------------------------------------------
-HUBS = 320
-HUB_SPACING = 1.15
+HUBS = 380
+HUB_SPACING = 1.0
 HUB_MIN_SHARE = 0.00025
 EDGE_MAX = 18.0
-T_DET = 1.40
+T_DET = 1.44
 PEN_NEAR = 12000.0
 PEN_DET = 3000.0
 PEN_BRIDGE = 1.0
-PEN_DET_EXCESS = 3000.0  # per unit mean pair-detour excess over 1.55
+PEN_DET_EXCESS = 2500.0  # per unit mean pair-detour excess over 1.65
 SEED = 20261224
 
 
@@ -176,8 +176,8 @@ def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy):
                 dy = peak_xy[s, 1] - peak_xy[t, 1]
                 pd = dist[t] / math.sqrt(dx * dx + dy * dy)
                 det_sum += pd
-                if pd > 1.55:
-                    det_excess += pd - 1.55
+                if pd > 1.65:
+                    det_excess += pd - 1.65
                 det_cnt += 1
     detour = det_sum / det_cnt if det_cnt else 9.9
     excess = det_excess / det_cnt if det_cnt else 9.9
@@ -194,7 +194,7 @@ def near_target(people):
     dx = np.median(np.diff(row)) if len(row) > 2 else 0.7
     area = max(dx, 0.2) * 0.927
     dense_share = P[P[:, 2] / area > 5000, 2].sum() / P[:, 2].sum()
-    return float(np.clip(0.34 + 0.68 * dense_share, 0.585, 0.775))
+    return float(np.clip(0.34 + 0.68 * dense_share, 0.57, 0.775))
 
 
 class Solver:
@@ -205,6 +205,11 @@ class Solver:
         self.total_pop = self.P[:, 2].sum()
         self.cell_pop = self.P[:, 2]
         self.tree = cKDTree(self.P[:, :2])
+        self.buckets = {}
+        for i, (x, y) in enumerate(self.P[:, :2]):
+            self.buckets.setdefault((int(x // 1), int(y // 1)), []).append(i)
+        self.buckets = {k: np.array(v, np.int64)
+                        for k, v in self.buckets.items()}
         self.t_near = near_target(people)
         self.rng = np.random.default_rng(SEED)
         self._terminals()
@@ -288,18 +293,20 @@ class Solver:
         ln = np.hypot(*seg)
         if ln < 1e-9:
             return np.empty(0, np.int64)
-        m = max(2, int(ln / 0.25) + 1)
-        pts = p + seg * np.linspace(0, 1, m)[:, None]
-        cand = set()
-        for ball in self.tree.query_ball_point(pts, 1.05):
-            cand.update(ball)
-        if not cand:
+        x0 = math.floor(min(p[0], q[0]) - 1)
+        x1 = math.floor(max(p[0], q[0]) + 1)
+        y0 = math.floor(min(p[1], q[1]) - 1)
+        y1 = math.floor(max(p[1], q[1]) + 1)
+        parts = [self.buckets[(x, y)]
+                 for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)
+                 if (x, y) in self.buckets]
+        if not parts:
             return np.empty(0, np.int64)
-        idx = np.array(sorted(cand))
+        idx = np.concatenate(parts)
         rel = self.P[idx, :2] - p
         t = np.clip((rel @ seg) / (ln * ln), 0, 1)
         d = np.hypot(*(rel - t[:, None] * seg).T)
-        return idx[d <= 1.0]
+        return np.sort(idx[d <= 1.0])
 
     def _init_mst(self):
         n = len(self.T)
@@ -336,6 +343,7 @@ class Solver:
                 + PEN_DET * max(0.0, det - T_DET)
                 + PEN_DET_EXCESS * excess
                 + PEN_BRIDGE * bridge
+                + 10.0 * max(0.0, bridge - 0.012 * length)
                 + 5000.0 * unreach
                 + 100.0 * disconn)
 
@@ -556,6 +564,7 @@ class Solver:
                 old_cells = {i: self.cells[i] for i in inc}
                 old_union = np.unique(np.concatenate(
                     [old_cells[i] for i in inc])) if inc else np.empty(0, np.int64)
+                trials = []
                 for step in (0.4, 0.2, 0.1, 0.05):
                     for ang in range(8):
                         d = step * np.array([math.cos(ang * math.pi / 4),
@@ -579,17 +588,24 @@ class Solver:
                             covered_t += self.cell_pop[
                                 c[self.counts[c] == 0]].sum()
                             self.counts[c] += 1
-                        for i in inc:
-                            self.L[i] = new_L[i]
-                        m = self._metrics()
-                        obj_t = self._objective(length_t, covered_t, m)
-                        for i in inc:  # restore counts and lengths
+                        for i in inc:  # restore counts
                             self.counts[new_cells[i]] -= 1
-                            self.L[i] = old_L[i]
                         for i in inc:
                             self.counts[old_cells[i]] += 1
-                        if obj_t < best_obj - 1e-9 and m[3] == 0:
-                            best_obj, best_xy = obj_t, xy.copy()
+                        approx = self._objective(length_t, covered_t, self.m)
+                        trials.append((approx, xy, new_L, length_t, covered_t))
+                trials.sort(key=lambda t: t[0])
+                for approx, xy, new_L, length_t, covered_t in trials[:4]:
+                    if approx > best_obj + 30:
+                        break
+                    for i in inc:
+                        self.L[i] = new_L[i]
+                    m = self._metrics()
+                    obj_t = self._objective(length_t, covered_t, m)
+                    for i in inc:
+                        self.L[i] = old_L[i]
+                    if obj_t < best_obj - 1e-9 and m[3] == 0:
+                        best_obj, best_xy = obj_t, xy.copy()
                 if not np.array_equal(best_xy, self.T[node]):
                     self.T[node] = best_xy
                     for i in inc:
@@ -605,15 +621,24 @@ class Solver:
 
 def solve(people, peaks):
     s = Solver(people, peaks)
+    # scale the search budget down on large candidate graphs so a city
+    # stays well inside the 10-minute limit on slower machines
+    scale = min(1.0, max(0.5, 3000 / len(s.E)))
     s.greedy_cover()
-    s.sa(35000)
+    s.sa(int(60000 * scale))
     s.polish()
     s.split_long()
-    s.relocate(passes=2)
+    s.relocate(passes=3)
     s.add_gap_hubs()
     s.greedy_cover(max_adds=120)
-    s.sa(25000, t0=2.5, t1=0.02)
+    s.sa(int(25000 * scale), t0=2.5, t1=0.02)
     s.polish()
+    s.relocate(passes=3)
+    s.add_gap_hubs()
+    s.greedy_cover(max_adds=80)
+    s.sa(int(15000 * scale), t0=1.2, t1=0.02)
+    s.polish()
+    s.split_long(min_len=2.6)
     s.relocate(passes=2)
     s.polish()
     if s.m[4] > 0:  # disconnected track is not scored: drop and repair
