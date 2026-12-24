@@ -12,10 +12,16 @@ The people-near target adapts to the city: the share of people living
 in dense cells (over 5,000/km2) predicts how much of the population a
 real railway plausibly reaches, so sprawling low-density cities get a
 lower target than compact dense ones instead of burning track chasing
-coverage the real network never had.
+coverage the real network never had. The bridge-share cap and its
+penalty adapt the same way: meshy metros strand little track, radial
+sprawling networks strand a lot, so bridge insurance is priced by how
+much of it the real network plausibly has. Extra memetic cycles
+(anneal, polish, relocate) run at the end, and a hard polish minimises
+length subject to the near/detour targets holding.
 """
 import json
 import math
+import time
 import sys
 
 import numpy as np
@@ -44,8 +50,9 @@ T_NEAR_OFF = 0.0
 T_NEAR_FLOOR = 0.62
 T_NEAR_CAP = 0.80
 SA_MULT = 2.2
-CAP_PEN = 5.0
+CAP_PEN = -1.0  # -1 = adaptive by bridge cap
 SEED = 20261224
+DEADLINE = [None]
 
 
 @njit
@@ -298,7 +305,12 @@ def near_target(people, peaks):
     pop_m, dense_share, r50 = city_features(people, peaks)
     t = (0.58 + 0.18 * dense_share + 0.02 * math.log2(max(pop_m, 0.5) / 4)
          + 0.01 * max(0.0, 11.0 - r50)
-         + (0.03 * min(1.0, max(0.0, (pop_m - 2.2) / 1.8)) if len(people) >= 5500 else 0.0) + T_NEAR_OFF)
+         + (0.03 * min(1.0, max(0.0, (pop_m - 2.2) / 1.8)) if len(people) >= 5500 else 0.0)
+         # mature-metro insurance: many populated cells at moderate
+         # density is where real railways reach furthest (Paris/Munich
+         # type); sprawling Warsaw-type cities stay excluded by density
+         + (0.02 if len(people) >= 6000 and dense_share >= 0.42 else 0.0)
+         + T_NEAR_OFF)
     return float(np.clip(t, T_NEAR_FLOOR, T_NEAR_CAP))
 
 
@@ -336,6 +348,10 @@ class Solver:
                         for k, v in self.buckets.items()}
         self.t_near = near_target(people, peaks)
         self.cap = bridge_cap(people, peaks)
+        # bridge insurance is worth far less where the cap is loose
+        # (sprawling radial cities strand much more real track)
+        self.cap_pen = (CAP_PEN if CAP_PEN >= 0
+                        else float(min(5.0, max(0.5, 0.09 / self.cap))))
         self.peak_p = self._peak_p()
         self.peak_log = np.log(1.0 - self.peak_p)
         order = np.argsort(-self.peak_p)
@@ -501,7 +517,7 @@ class Solver:
                 + PEN_DET * max(0.0, det - T_DET)
                 + PEN_DET_EXCESS * excess
                 + PEN_BRIDGE * bridge
-                + CAP_PEN * max(0.0, bridge50 - self.cap * length)
+                + self.cap_pen * max(0.0, bridge50 - self.cap * length)
                 + 5000.0 * unreach
                 + 100.0 * disconn)
 
@@ -568,6 +584,13 @@ class Solver:
         return (np.cumsum(add_bias / add_bias.sum()),
                 np.cumsum(rem_bias / rem_bias.sum()))
 
+    def _incident(self):
+        inc = [[] for _ in range(len(self.T))]
+        for i, (a, b) in enumerate(self.E):
+            inc[int(a)].append(i)
+            inc[int(b)].append(i)
+        return inc
+
     def sa(self, iters, t0=6.0, t1=0.02):
         rng = self.rng
         add_cdf, rem_cdf = self._bias_cdfs()
@@ -575,6 +598,8 @@ class Solver:
         for it in range(iters):
             if it and it % 4000 == 0:
                 add_cdf, rem_cdf = self._bias_cdfs()
+                if DEADLINE[0] is not None and time.time() > DEADLINE[0]:
+                    break
             temp = t0 * (t1 / t0) ** (it / iters)
             r = rng.random()
             if r < 0.45:
@@ -741,41 +766,77 @@ class Solver:
                 and det <= T_DET + 1e-9
                 and bridge50 <= self.cap * length + 1e-9)
 
+    def _hard_ok(self, length, covered, m, old_bridge50):
+        det, excess, bridge, unreach, disconn, bridge50 = m
+        if unreach or disconn > 0.01:
+            return False
+        if covered / self.total_pop < self.t_near - 1e-9 or det > T_DET + 1e-9:
+            return False
+        return bridge50 <= max(self.cap * length, old_bridge50 + 0.5)
+
     def hard_polish(self):
-        """Minimise length subject to the three targets holding exactly:
-        removals / prunes / bypasses only while feasible."""
-        if not self._feasible(self.length, self.covered, self.m):
+        """Minimise length subject to near/detour targets holding and
+        absolute bridge km not growing: removals and 1-for-1 swaps."""
+        if (self.covered / self.total_pop < self.t_near - 1e-9
+                or self.m[0] > T_DET + 1e-9 or self.m[3]):
             return
         for _ in range(5):
             improved = False
-            # single removals, longest first
             for i in list(np.where(self.sel)[0][np.argsort(-self.L[self.sel])]):
+                old_b50 = self.m[5]
                 d = self._apply([(int(i), False)])
                 m = self._metrics()
-                if self._feasible(self.length, self.covered, m):
+                if self._hard_ok(self.length, self.covered, m, old_b50):
                     self.m = m
                     self.unreach = m[3]
                     self.obj = self._objective(self.length, self.covered, m)
                     improved = True
                 else:
                     self._revert([(int(i), False)], d)
+            if self._hard_swaps():
+                improved = True
             if not improved:
                 break
+
+    def _hard_swaps(self):
+        incident = self._incident()
+        improved = False
+        for i in list(np.where(self.sel)[0][np.argsort(-self.L[self.sel])]):
+            if not self.sel[i]:
+                continue
+            a, b = int(self.E[i, 0]), int(self.E[i, 1])
+            pool = [j for j in incident[a] + incident[b]
+                    if j != i and not self.sel[j] and self.L[j] < self.L[i] - 0.05]
+            pool.sort(key=lambda j: self.L[j])
+            for j in pool[:6]:
+                old_b50 = self.m[5]
+                moves = [(int(i), False), (int(j), True)]
+                d = self._apply(moves)
+                m = self._metrics()
+                if self._hard_ok(self.length, self.covered, m, old_b50):
+                    self.m = m
+                    self.unreach = m[3]
+                    self.obj = self._objective(self.length, self.covered, m)
+                    improved = True
+                    break
+                self._revert(moves, d)
+        return improved
 
     def repair(self, max_adds=200):
         """If a target is violated, add links with 6x penalties until
         feasible or no addition helps."""
-        global PEN_NEAR, PEN_DET, PEN_BRIDGE, CAP_PEN
+        global PEN_NEAR, PEN_DET, PEN_BRIDGE
         if self._feasible(self.length, self.covered, self.m):
             return
-        saved = (PEN_NEAR, PEN_DET, PEN_BRIDGE, CAP_PEN)
-        PEN_NEAR, PEN_DET, PEN_BRIDGE, CAP_PEN = (saved[0] * 6, saved[1] * 6,
-                                                  saved[2] * 6, saved[3] * 6)
+        saved = (PEN_NEAR, PEN_DET, PEN_BRIDGE, self.cap_pen)
+        PEN_NEAR, PEN_DET, PEN_BRIDGE = (saved[0] * 6, saved[1] * 6,
+                                         saved[2] * 6)
+        self.cap_pen = saved[3] * 6
         self.obj = self._objective(self.length, self.covered, self.m)
         try:
             self.greedy_cover(max_adds=max_adds)
         finally:
-            PEN_NEAR, PEN_DET, PEN_BRIDGE, CAP_PEN = saved
+            PEN_NEAR, PEN_DET, PEN_BRIDGE, self.cap_pen = saved
             self.obj = self._objective(self.length, self.covered, self.m)
 
     def split_long(self, min_len=3.2):
@@ -869,7 +930,7 @@ class Solver:
                 old_union = np.unique(np.concatenate(
                     [old_cells[i] for i in inc])) if inc else np.empty(0, np.int64)
                 trials = []
-                for step in (0.4, 0.2, 0.1, 0.05):
+                for step in (0.4, 0.2, 0.1, 0.05, 0.025):
                     for ang in range(8):
                         d = step * np.array([math.cos(ang * math.pi / 4),
                                              math.sin(ang * math.pi / 4)])
@@ -924,7 +985,9 @@ class Solver:
 
 
 def solve(people, peaks):
-    net, feasible, length = _run_once(people, peaks, SEED)
+    DEADLINE[0] = time.time() + 560.0  # emergency brake; normally unused
+    net, feasible, length, obj = _run_once(people, peaks, SEED)
+    DEADLINE[0] = None
     return net
 
 
@@ -933,9 +996,10 @@ def _run_once(people, peaks, seed):
     best = [None]
 
     def snap():
-        if s._feasible(s.length, s.covered, s.m):
-            if best[0] is None or s.length < best[0][0]:
-                best[0] = (s.length, s.T.copy(), s.E.copy(), s.sel.copy())
+        if (s.m[3] == 0 and s.covered / s.total_pop >= s.t_near - 0.003
+                and s.m[0] <= T_DET + 0.01):
+            if best[0] is None or s.obj < best[0][0]:
+                best[0] = (s.obj, s.T.copy(), s.E.copy(), s.sel.copy())
     scale = min(1.0, max(0.5, 4200 / len(s.E))) * SA_MULT
     s.greedy_cover(max_adds=250)
     s.sa(int(60000 * scale))
@@ -954,6 +1018,10 @@ def _run_once(people, peaks, seed):
     s.split_long(min_len=2.6)
     s.relocate(passes=2)
     s.polish(); s.repair(); s.hard_polish(); snap()
+    for cyc in range(2):
+        s.sa(int(14000 * scale), t0=0.8, t1=0.02)
+        s.polish(); s.relocate(passes=2)
+        s.polish(); s.repair(); s.hard_polish(); snap()
     if s.m[4] > 0:  # disconnected track is not scored: drop and repair
         adj = [[] for _ in range(len(s.T))]
         for a, b in s.E[s.sel]:
@@ -1009,7 +1077,7 @@ def _run_once(people, peaks, seed):
     s._recount()
     s.repair(); s.hard_polish()
     snap()
-    if best[0] is not None and best[0][0] < s.length:
+    if best[0] is not None and best[0][0] < s.obj - 1.0:
         _, s.T, s.E, s.sel = best[0]
         s._refresh_edges()
         s._recount()
@@ -1034,7 +1102,7 @@ def _run_once(people, peaks, seed):
     links = [[remap[a], remap[b]] for a, b in links]
     net = {"nodes": nodes, "links": links,
            "peaks": [remap[i] for i in range(s.n_peak)]}
-    return net, s._feasible(s.length, s.covered, s.m), s.length
+    return net, s._feasible(s.length, s.covered, s.m), s.length, s.obj
 
 
 if __name__ == "__main__":
