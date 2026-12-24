@@ -1,22 +1,18 @@
 """Beat the slime mould: design a railway from where people live.
 
 Recipe: hub points on the densest population cells; every plausible link
-between peaks and hubs (Delaunay, nearest neighbours, all peak pairs) is a
-candidate. Simulated annealing over the link set minimises track length
-plus penalties for falling short on the three tests (people within 1 km,
-detour between peaks, bridge track that strands a peak), with detour and
-bridge terms weighted by each peak's estimated chance of being counted
-(a real station within 2 km, predicted from the population packed around
-it). Long links are split and hub points then move continuously so lines
-bend through dense cells, and the anneal runs again warm. A final polish
-removes track only while all three targets still hold.
+between peaks and hubs (Delaunay + nearest neighbours) is a candidate.
+Simulated annealing over the link set minimises track length plus heavy
+penalties for falling short on the three tests (people within 1 km,
+detour between peaks, bridge track that strands a peak). Long links are
+split and hub points are then moved continuously so lines bend through
+dense cells, and the anneal runs again warm.
 
-Targets adapt to the city, because the real railway is not known: the
-people-near target rises with population density, size and compactness,
-and the bridge-share cap is tight for big cities (meshy metros strand
-almost nothing) but loose for small sprawling ones (radial networks
-strand a lot), instead of burning track chasing a mesh the real network
-never had.
+The people-near target adapts to the city: the share of people living
+in dense cells (over 5,000/km2) predicts how much of the population a
+real railway plausibly reaches, so sprawling low-density cities get a
+lower target than compact dense ones instead of burning track chasing
+coverage the real network never had.
 """
 import json
 import math
@@ -33,7 +29,6 @@ except Exception:  # pragma: no cover - final machine has numba
     def njit(f=None, **kw):
         return f if f is not None else (lambda g: g)
 
-# --- tunables -------------------------------------------------------------
 HUBS = 380
 HUB_SPACING = 1.0
 HUB_MIN_SHARE = 0.00025
@@ -47,16 +42,18 @@ PEN_DET_EXCESS = 800.0
 EXCESS_TH = 1.65
 T_NEAR_OFF = 0.0
 T_NEAR_FLOOR = 0.62
-T_NEAR_CAP = 0.8
-SA_MULT = 2.0
+T_NEAR_CAP = 0.80
+SA_MULT = 2.2
 CAP_PEN = 5.0
 SEED = 20261224
 
 
 @njit
 def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy, peak_p, peak_log, sources, is_source):
-    """(mean detour, mean pair-detour excess over 1.40, bridge km,
-    unreachable peak pairs, selected km outside the peak component)."""
+    """(weighted detour, weighted excess, weighted bridge km, unreachable,
+    disconnected km, bridge km) over the selected links. Degree-2 chains
+    are contracted first: distances and bridge km are preserved, and the
+    graph the Dijkstras run on is far smaller."""
     m = len(eu)
     deg = np.zeros(n_nodes, np.int64)
     for i in range(m):
@@ -74,6 +71,73 @@ def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy, peak_p, peak_log, sources, 
         nbr[cur[a]] = b; wgt[cur[a]] = ew[i]; eid[cur[a]] = i; cur[a] += 1
         nbr[cur[b]] = a; wgt[cur[b]] = ew[i]; eid[cur[b]] = i; cur[b] += 1
 
+    # contract degree-2 non-peak chains
+    cu = np.empty(m, np.int64)
+    cv = np.empty(m, np.int64)
+    cw = np.empty(m, np.float64)
+    cm = 0
+    seen_e = np.zeros(m, np.bool_)
+    disconn_km = 0.0
+    for h in range(n_nodes):
+        if deg[h] == 2 and h >= n_peak:
+            continue
+        for k in range(off[h], off[h + 1]):
+            if seen_e[eid[k]]:
+                continue
+            # walk the chain from h along edge eid[k]
+            length = wgt[k]
+            seen_e[eid[k]] = True
+            prev_e = eid[k]
+            node = nbr[k]
+            while deg[node] == 2 and node >= n_peak:
+                nxt_e = -1
+                nxt_node = -1
+                nxt_w = 0.0
+                for kk in range(off[node], off[node + 1]):
+                    if eid[kk] == prev_e:
+                        continue
+                    nxt_e = eid[kk]
+                    nxt_node = nbr[kk]
+                    nxt_w = wgt[kk]
+                    break
+                if nxt_e == -1:
+                    break
+                seen_e[nxt_e] = True
+                length += nxt_w
+                prev_e = nxt_e
+                node = nxt_node
+            if node == h:
+                # cycle hanging off one hub: no bridges, no detour effect;
+                # count its km as disconnected unless hub is in peak comp
+                cu[cm] = h; cv[cm] = h; cw[cm] = length; cm += 1
+            else:
+                cu[cm] = h; cv[cm] = node; cw[cm] = length; cm += 1
+    # pure cycles with no hub (disconnected track)
+    for i in range(m):
+        if not seen_e[i]:
+            disconn_km += ew[i]
+            seen_e[i] = True
+
+    # contracted adjacency
+    cdeg = np.zeros(n_nodes, np.int64)
+    for i in range(cm):
+        if cu[i] != cv[i]:
+            cdeg[cu[i]] += 1
+            cdeg[cv[i]] += 1
+    coff = np.zeros(n_nodes + 1, np.int64)
+    for i in range(n_nodes):
+        coff[i + 1] = coff[i] + cdeg[i]
+    cnbr = np.empty(2 * cm, np.int64)
+    cwgt = np.empty(2 * cm, np.float64)
+    ceid = np.empty(2 * cm, np.int64)
+    ccur = coff[:-1].copy()
+    for i in range(cm):
+        if cu[i] == cv[i]:
+            continue
+        a, b = cu[i], cv[i]
+        cnbr[ccur[a]] = b; cwgt[ccur[a]] = cw[i]; ceid[ccur[a]] = i; ccur[a] += 1
+        cnbr[ccur[b]] = a; cwgt[ccur[b]] = cw[i]; ceid[ccur[b]] = i; ccur[b] += 1
+
     in_comp = np.zeros(n_nodes, np.bool_)
     stack = np.empty(n_nodes, np.int64)
     sp = 0
@@ -81,15 +145,14 @@ def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy, peak_p, peak_log, sources, 
     while sp > 0:
         sp -= 1
         u = stack[sp]
-        for k in range(off[u], off[u + 1]):
-            v = nbr[k]
+        for k in range(coff[u], coff[u + 1]):
+            v = cnbr[k]
             if not in_comp[v]:
                 in_comp[v] = True
                 stack[sp] = v; sp += 1
-    disconn_km = 0.0
-    for i in range(m):
-        if not in_comp[eu[i]]:
-            disconn_km += ew[i]
+    for i in range(cm):
+        if not in_comp[cu[i]]:
+            disconn_km += cw[i]
 
     disc = np.full(n_nodes, -1, np.int64)
     low = np.zeros(n_nodes, np.int64)
@@ -105,23 +168,23 @@ def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy, peak_p, peak_log, sources, 
     timer = 0
     it_idx = np.zeros(n_nodes, np.int64)
     for root in range(n_nodes):
-        if disc[root] != -1 or deg[root] == 0:
+        if disc[root] != -1 or cdeg[root] == 0:
             continue
         disc[root] = low[root] = timer; timer += 1
-        it_idx[root] = off[root]
+        it_idx[root] = coff[root]
         sp = 0
         stack[sp] = root; sp += 1
         while sp > 0:
             u = stack[sp - 1]
-            if it_idx[u] < off[u + 1]:
+            if it_idx[u] < coff[u + 1]:
                 k = it_idx[u]; it_idx[u] += 1
-                v = nbr[k]
-                if eid[k] == par_edge[u]:
+                v = cnbr[k]
+                if ceid[k] == par_edge[u]:
                     continue
                 if disc[v] == -1:
                     disc[v] = low[v] = timer; timer += 1
-                    par_edge[v] = eid[k]; par_node[v] = u
-                    it_idx[v] = off[v]
+                    par_edge[v] = ceid[k]; par_node[v] = u
+                    it_idx[v] = coff[v]
                     stack[sp] = v; sp += 1
                 elif disc[v] < disc[u]:
                     if disc[v] < low[u]:
@@ -140,12 +203,12 @@ def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy, peak_p, peak_log, sources, 
                     if low[u] > disc[p] and 0 < sub_peaks[u] < n_peak:
                         w_in = 1.0 - math.exp(sub_log[u])
                         w_out = 1.0 - math.exp(total_log - sub_log[u])
-                        bridge_km += ew[par_edge[u]] * w_in * w_out
-                        bridge50_km += ew[par_edge[u]]
+                        bridge_km += cw[par_edge[u]] * w_in * w_out
+                        bridge50_km += cw[par_edge[u]]
 
     dist = np.empty(n_nodes, np.float64)
-    heap_d = np.empty(4 * m + 16, np.float64)
-    heap_v = np.empty(4 * m + 16, np.int64)
+    heap_d = np.empty(4 * cm + 16, np.float64)
+    heap_v = np.empty(4 * cm + 16, np.int64)
     det_sum = 0.0
     det_excess = 0.0
     det_cnt = 0.0
@@ -179,9 +242,9 @@ def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy, peak_p, peak_log, sources, 
                     i = sm
             if d > dist[u]:
                 continue
-            for k in range(off[u], off[u + 1]):
-                v = nbr[k]
-                nd = d + wgt[k]
+            for k in range(coff[u], coff[u + 1]):
+                v = cnbr[k]
+                nd = d + cwgt[k]
                 if nd < dist[v]:
                     dist[v] = nd
                     heap_d[hn] = nd; heap_v[hn] = v; hn += 1
@@ -235,7 +298,7 @@ def near_target(people, peaks):
     pop_m, dense_share, r50 = city_features(people, peaks)
     t = (0.58 + 0.18 * dense_share + 0.02 * math.log2(max(pop_m, 0.5) / 4)
          + 0.01 * max(0.0, 11.0 - r50)
-         + (0.03 if len(people) >= 5500 else 0.0) + T_NEAR_OFF)
+         + (0.03 * min(1.0, max(0.0, (pop_m - 2.2) / 1.8)) if len(people) >= 5500 else 0.0) + T_NEAR_OFF)
     return float(np.clip(t, T_NEAR_FLOOR, T_NEAR_CAP))
 
 
@@ -259,7 +322,7 @@ def bridge_cap(people, peaks):
 
 
 class Solver:
-    def __init__(self, people, peaks):
+    def __init__(self, people, peaks, seed=None):
         self.P = np.array(people, float)
         self.K = np.array(peaks, float)
         self.n_peak = len(self.K)
@@ -279,7 +342,7 @@ class Solver:
         self.sources = np.sort(order[:34]).astype(np.int64)
         self.is_source = np.zeros(self.n_peak, bool)
         self.is_source[self.sources] = True
-        self.rng = np.random.default_rng(SEED)
+        self.rng = np.random.default_rng(SEED if seed is None else seed)
         self._terminals()
         self._candidates()
         self._init_mst()
@@ -861,7 +924,12 @@ class Solver:
 
 
 def solve(people, peaks):
-    s = Solver(people, peaks)
+    net, feasible, length = _run_once(people, peaks, SEED)
+    return net
+
+
+def _run_once(people, peaks, seed):
+    s = Solver(people, peaks, seed=seed)
     best = [None]
 
     def snap():
@@ -964,8 +1032,9 @@ def solve(people, peaks):
     remap = {old: i for i, old in enumerate(used)}
     nodes = [[float(s.T[i, 0]), float(s.T[i, 1])] for i in used]
     links = [[remap[a], remap[b]] for a, b in links]
-    return {"nodes": nodes, "links": links,
-            "peaks": [remap[i] for i in range(s.n_peak)]}
+    net = {"nodes": nodes, "links": links,
+           "peaks": [remap[i] for i in range(s.n_peak)]}
+    return net, s._feasible(s.length, s.covered, s.m), s.length
 
 
 if __name__ == "__main__":
