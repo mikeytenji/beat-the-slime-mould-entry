@@ -1,18 +1,22 @@
 """Beat the slime mould: design a railway from where people live.
 
 Recipe: hub points on the densest population cells; every plausible link
-between peaks and hubs (Delaunay + nearest neighbours) is a candidate.
-Simulated annealing over the link set minimises track length plus heavy
-penalties for falling short on the three tests (people within 1 km,
-detour between peaks, bridge track that strands a peak). Long links are
-split and hub points are then moved continuously so lines bend through
-dense cells, and the anneal runs again warm.
+between peaks and hubs (Delaunay, nearest neighbours, all peak pairs) is a
+candidate. Simulated annealing over the link set minimises track length
+plus penalties for falling short on the three tests (people within 1 km,
+detour between peaks, bridge track that strands a peak), with detour and
+bridge terms weighted by each peak's estimated chance of being counted
+(a real station within 2 km, predicted from the population packed around
+it). Long links are split and hub points then move continuously so lines
+bend through dense cells, and the anneal runs again warm. A final polish
+removes track only while all three targets still hold.
 
-The people-near target adapts to the city: the share of people living
-in dense cells (over 5,000/km2) predicts how much of the population a
-real railway plausibly reaches, so sprawling low-density cities get a
-lower target than compact dense ones instead of burning track chasing
-coverage the real network never had.
+Targets adapt to the city, because the real railway is not known: the
+people-near target rises with population density, size and compactness,
+and the bridge-share cap is tight for big cities (meshy metros strand
+almost nothing) but loose for small sprawling ones (radial networks
+strand a lot), instead of burning track chasing a mesh the real network
+never had.
 """
 import json
 import math
@@ -34,16 +38,23 @@ HUBS = 380
 HUB_SPACING = 1.0
 HUB_MIN_SHARE = 0.00025
 EDGE_MAX = 18.0
-T_DET = 1.44
-PEN_NEAR = 12000.0
-PEN_DET = 3000.0
-PEN_BRIDGE = 1.0
-PEN_DET_EXCESS = 2500.0  # per unit mean pair-detour excess over 1.65
+T_DET = 1.39
+PEN_NEAR = 9000.0
+PEN_DET = 1500.0
+PEN_BRIDGE = 0.15
+BRIDGE_CAP = -1.0  # -1 = adaptive by population
+PEN_DET_EXCESS = 800.0
+EXCESS_TH = 1.65
+T_NEAR_OFF = 0.0
+T_NEAR_FLOOR = 0.62
+T_NEAR_CAP = 0.8
+SA_MULT = 2.0
+CAP_PEN = 5.0
 SEED = 20261224
 
 
 @njit
-def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy):
+def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy, peak_p, peak_log, sources, is_source):
     """(mean detour, mean pair-detour excess over 1.40, bridge km,
     unreachable peak pairs, selected km outside the peak component)."""
     m = len(eu)
@@ -85,7 +96,12 @@ def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy):
     par_edge = np.full(n_nodes, -1, np.int64)
     par_node = np.full(n_nodes, -1, np.int64)
     sub_peaks = np.zeros(n_nodes, np.int64)
+    sub_log = np.zeros(n_nodes, np.float64)
+    total_log = 0.0
+    for i in range(n_peak):
+        total_log += peak_log[i]
     bridge_km = 0.0
+    bridge50_km = 0.0
     timer = 0
     it_idx = np.zeros(n_nodes, np.int64)
     for root in range(n_nodes):
@@ -114,22 +130,31 @@ def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy):
                 sp -= 1
                 if u < n_peak:
                     sub_peaks[u] += 1
+                    sub_log[u] += peak_log[u]
                 p = par_node[u]
                 if p != -1:
                     sub_peaks[p] += sub_peaks[u]
+                    sub_log[p] += sub_log[u]
                     if low[u] < low[p]:
                         low[p] = low[u]
                     if low[u] > disc[p] and 0 < sub_peaks[u] < n_peak:
-                        bridge_km += ew[par_edge[u]]
+                        w_in = 1.0 - math.exp(sub_log[u])
+                        w_out = 1.0 - math.exp(total_log - sub_log[u])
+                        bridge_km += ew[par_edge[u]] * w_in * w_out
+                        bridge50_km += ew[par_edge[u]]
 
     dist = np.empty(n_nodes, np.float64)
     heap_d = np.empty(4 * m + 16, np.float64)
     heap_v = np.empty(4 * m + 16, np.int64)
     det_sum = 0.0
     det_excess = 0.0
-    det_cnt = 0
+    det_cnt = 0.0
     unreachable = 0
-    for s in range(n_peak):
+    for i in range(n_peak):
+        if not in_comp[i]:
+            unreachable += 25
+    for si in range(len(sources)):
+        s = sources[si]
         for i in range(n_nodes):
             dist[i] = 1e18
         dist[s] = 0.0
@@ -168,33 +193,69 @@ def eval_graph(eu, ev, ew, n_nodes, n_peak, peak_xy):
                         heap_d[p], heap_d[i] = heap_d[i], heap_d[p]
                         heap_v[p], heap_v[i] = heap_v[i], heap_v[p]
                         i = p
-        for t in range(s + 1, n_peak):
+        for t in range(n_peak):
+            if t == s or (is_source[t] and t < s):
+                continue
             if dist[t] >= 1e17:
-                unreachable += 1
+                pass
             else:
                 dx = peak_xy[s, 0] - peak_xy[t, 0]
                 dy = peak_xy[s, 1] - peak_xy[t, 1]
                 pd = dist[t] / math.sqrt(dx * dx + dy * dy)
-                det_sum += pd
-                if pd > 1.65:
-                    det_excess += pd - 1.65
-                det_cnt += 1
+                w = peak_p[s] * peak_p[t]
+                det_sum += w * pd
+                if pd > EXCESS_TH:
+                    det_excess += w * (pd - EXCESS_TH)
+                det_cnt += w
     detour = det_sum / det_cnt if det_cnt else 9.9
     excess = det_excess / det_cnt if det_cnt else 9.9
-    return detour, excess, bridge_km, unreachable, disconn_km
+    return detour, excess, bridge_km, unreachable, disconn_km, bridge50_km
 
 
-def near_target(people):
-    """Adaptive people-near target from the dense-cell population share."""
+def city_features(people, peaks):
     P = np.array(people, float)
+    tot = P[:, 2].sum()
     ys = np.round(P[:, 1], 3)
-    # cell width from the fullest row of cells (grid shears with latitude)
     vals, cnts = np.unique(ys, return_counts=True)
     row = np.sort(P[ys == vals[np.argmax(cnts)], 0])
     dx = np.median(np.diff(row)) if len(row) > 2 else 0.7
     area = max(dx, 0.2) * 0.927
-    dense_share = P[P[:, 2] / area > 5000, 2].sum() / P[:, 2].sum()
-    return float(np.clip(0.34 + 0.68 * dense_share, 0.57, 0.775))
+    dense_share = P[P[:, 2] / area > 5000, 2].sum() / tot
+    cen = (P[:, :2] * P[:, 2:3]).sum(0) / tot
+    d = np.hypot(*(P[:, :2] - cen).T)
+    order = np.argsort(d)
+    r50 = float(d[order][np.searchsorted(np.cumsum(P[order, 2]), 0.5 * tot)])
+    return tot / 1e6, dense_share, r50
+
+
+def near_target(people, peaks):
+    """People-near target: real networks reach more people in big,
+    dense, compact cities; margins err high because missing the test
+    scores 150 while overshooting only costs track."""
+    pop_m, dense_share, r50 = city_features(people, peaks)
+    t = (0.58 + 0.18 * dense_share + 0.02 * math.log2(max(pop_m, 0.5) / 4)
+         + 0.01 * max(0.0, 11.0 - r50)
+         + (0.03 if len(people) >= 5500 else 0.0) + T_NEAR_OFF)
+    return float(np.clip(t, T_NEAR_FLOOR, T_NEAR_CAP))
+
+
+def bridge_cap(people, peaks):
+    """Bridge-share cap: meshy metros (low real cut-off) are big;
+    small radial networks strand far more track, so allow more."""
+    if BRIDGE_CAP >= 0:
+        return BRIDGE_CAP
+    pop_m, dense_share, r50 = city_features(people, peaks)
+    if pop_m >= 9:
+        cap = 0.017
+    elif pop_m >= 5:
+        cap = 0.030
+    elif pop_m >= 4.2:
+        cap = 0.028
+    else:
+        cap = 0.060
+    if dense_share < 0.45:  # sprawling cities have radial, bridge-heavy rail
+        cap = min(0.13, cap * 2.2)
+    return cap
 
 
 class Solver:
@@ -210,11 +271,35 @@ class Solver:
             self.buckets.setdefault((int(x // 1), int(y // 1)), []).append(i)
         self.buckets = {k: np.array(v, np.int64)
                         for k, v in self.buckets.items()}
-        self.t_near = near_target(people)
+        self.t_near = near_target(people, peaks)
+        self.cap = bridge_cap(people, peaks)
+        self.peak_p = self._peak_p()
+        self.peak_log = np.log(1.0 - self.peak_p)
+        order = np.argsort(-self.peak_p)
+        self.sources = np.sort(order[:34]).astype(np.int64)
+        self.is_source = np.zeros(self.n_peak, bool)
+        self.is_source[self.sources] = True
         self.rng = np.random.default_rng(SEED)
         self._terminals()
         self._candidates()
         self._init_mst()
+
+    def _peak_p(self):
+        """P(peak is counted: a real station within 2 km), from the
+        population packed around the peak. Fitted on practice cities."""
+        balls = self.tree.query_ball_point(self.K, 2.0)
+        pop2 = np.array([self.P[b, 2].sum() if b else 0.0 for b in balls])
+        balls5 = self.tree.query_ball_point(self.K, 5.0)
+        pop5 = np.array([self.P[b, 2].sum() if b else 0.0 for b in balls5])
+        _, nn = self.tree.query(self.K)
+        cellpop = self.P[nn, 2]
+        cen = (self.P[:, :2] * self.P[:, 2:3]).sum(0) / self.total_pop
+        dist_c = np.hypot(*(self.K - cen).T)
+        z = (4.007 + 2.316 * np.log(pop2 / self.total_pop * 1000 + 1e-9)
+             - 1.350 * np.log(cellpop / self.total_pop * 1e5 + 1e-9)
+             - 0.461 * dist_c / 20 - 0.434 * np.log(pop5 / self.total_pop * 100 + 1e-9)
+             - 0.377 * math.log(self.total_pop / 1e6))
+        return np.clip(1.0 / (1.0 + np.exp(-z)), 0.05, 0.98)
 
     # -- construction ------------------------------------------------------
     def _terminals(self):
@@ -251,6 +336,12 @@ class Solver:
             if np.hypot(*(T[a] - T[b])) <= EDGE_MAX:
                 keep.append((a, b))
         have = set(keep)
+        for a in range(self.n_peak):  # every peak pair is a candidate shortcut
+            for b in range(a + 1, self.n_peak):
+                e = (a, b)
+                if e not in have:
+                    keep.append(e)
+                    have.add(e)
         for a in range(self.n_peak):  # each peak keeps 6 nearest links
             near = np.argsort(np.hypot(*(T - T[a]).T), kind="stable")[1:7]
             for b in near:
@@ -309,14 +400,17 @@ class Solver:
         return np.sort(idx[d <= 1.0])
 
     def _init_mst(self):
-        n = len(self.T)
-        g = csr_matrix((self.L, (self.E[:, 0], self.E[:, 1])), shape=(n, n))
-        g = g + g.T
-        mst = minimum_spanning_tree(g).tocoo()
+        # start from the peak spanning tree only: hubs join where the
+        # greedy cover / anneal finds them worth their track
+        n = self.n_peak
+        D = np.hypot(*(self.K[:, None, :] - self.K[None, :, :]).T)
+        mst = minimum_spanning_tree(csr_matrix(D)).tocoo()
         eset = {(int(a), int(b)): i for i, (a, b) in enumerate(self.E)}
         self.sel = np.zeros(len(self.E), bool)
         for a, b in zip(mst.row, mst.col):
-            self.sel[eset[(min(int(a), int(b)), max(int(a), int(b)))]] = True
+            e = (min(int(a), int(b)), max(int(a), int(b)))
+            if e in eset:
+                self.sel[eset[e]] = True
         self._recount()
 
     def _recount(self):
@@ -333,17 +427,18 @@ class Solver:
         e = self.E[self.sel]
         return eval_graph(e[:, 0].copy(), e[:, 1].copy(),
                           self.L[self.sel].copy(), len(self.T),
-                          self.n_peak, self.K)
+                          self.n_peak, self.K, self.peak_p, self.peak_log,
+                          self.sources, self.is_source)
 
     def _objective(self, length, covered, m):
-        det, excess, bridge, unreach, disconn = m
+        det, excess, bridge, unreach, disconn, bridge50 = m
         near = covered / self.total_pop
         return (length
                 + PEN_NEAR * max(0.0, self.t_near - near)
                 + PEN_DET * max(0.0, det - T_DET)
                 + PEN_DET_EXCESS * excess
                 + PEN_BRIDGE * bridge
-                + 10.0 * max(0.0, bridge - 0.012 * length)
+                + CAP_PEN * max(0.0, bridge50 - self.cap * length)
                 + 5000.0 * unreach
                 + 100.0 * disconn)
 
@@ -386,7 +481,7 @@ class Solver:
             cand = np.where(~self.sel)[0]
             if not len(cand):
                 break
-            cand = cand[np.argsort(-(gain[cand] / (self.L[cand] + 0.5)))][:40]
+            cand = cand[np.argsort(-(gain[cand] / (self.L[cand] + 0.5)))][:24]
             best_i, best_new = None, self.obj
             for i in cand:
                 d = self._apply([(i, True)])
@@ -445,6 +540,8 @@ class Solver:
 
     def polish(self):
         """Greedy single-link removals and additions while they help."""
+        self.prune_branches()
+        self.bypass()
         for _ in range(4):
             improved = False
             for i in list(np.where(self.sel)[0]):
@@ -460,7 +557,7 @@ class Solver:
             # additions: shortlist by uncovered people per km
             gain = self.gains()
             cand = np.where(~self.sel)[0]
-            cand = cand[np.argsort(-(gain[cand] / (self.L[cand] + 0.5)))][:300]
+            cand = cand[np.argsort(-(gain[cand] / (self.L[cand] + 0.5)))][:200]
             for i in cand:
                 d = self._apply([(i, True)])
                 m = self._metrics()
@@ -471,8 +568,152 @@ class Solver:
                     improved = True
                 else:
                     self._revert([(i, True)], d)
+            self.prune_branches()
             if not improved:
                 break
+
+    def prune_branches(self):
+        """Remove whole peak-free subtrees hanging off bridges when the
+        objective improves; single-link moves cannot prune a branch
+        because the first cut disconnects it (heavy penalty)."""
+        for _ in range(6):
+            adj = {}
+            for i in np.where(self.sel)[0]:
+                a, b = int(self.E[i, 0]), int(self.E[i, 1])
+                adj.setdefault(a, []).append((b, int(i)))
+                adj.setdefault(b, []).append((a, int(i)))
+            # bridges via iterative DFS from peak 0
+            disc, low, par, par_e, order = {}, {}, {0: -1}, {}, []
+            timer = [0]
+            stack = [(0, iter(adj.get(0, [])))]
+            disc[0] = low[0] = timer[0]; timer[0] += 1
+            bridges = []
+            while stack:
+                u, it = stack[-1]
+                advanced = False
+                for v, ei in it:
+                    if ei == par_e.get(u):
+                        continue
+                    if v not in disc:
+                        disc[v] = low[v] = timer[0]; timer[0] += 1
+                        par[v] = u; par_e[v] = ei
+                        stack.append((v, iter(adj.get(v, []))))
+                        advanced = True
+                        break
+                    elif disc[v] < disc[u]:
+                        low[u] = min(low[u], disc[v])
+                if not advanced:
+                    stack.pop()
+                    order.append(u)
+                    p = par.get(u, -1)
+                    if p >= 0:
+                        low[p] = min(low[p], low[u])
+                        if low[u] > disc[p]:
+                            bridges.append((p, u, par_e[u]))
+            # subtree peak counts + link lists
+            sub_peaks = {u: (1 if u < self.n_peak else 0) for u in disc}
+            sub_links = {u: [] for u in disc}
+            for u in order:
+                p = par.get(u, -1)
+                if p >= 0:
+                    sub_peaks[p] += sub_peaks[u]
+                    sub_links[p] += sub_links[u] + [par_e[u]]
+            improved = False
+            # largest peak-free subtrees first
+            cands = [(len(sub_links[u]), u) for _, u, _ in bridges
+                     if sub_peaks[u] == 0 and sub_links[u]]
+            for _, u in sorted(cands, reverse=True):
+                moves = [(i, False) for i in sub_links[u] if self.sel[i]]
+                if not moves:
+                    continue
+                d = self._apply(moves)
+                m = self._metrics()
+                new = self._objective(self.length, self.covered, m)
+                if new < self.obj - 1e-9 and m[3] == 0:
+                    self.obj, self.m = new, m
+                    self.unreach = m[3]
+                    improved = True
+                else:
+                    self._revert(moves, d)
+            if not improved:
+                break
+
+    def bypass(self):
+        """Replace a-x-b chains with a direct a-b link when it helps."""
+        eset = {(int(a), int(b)): i for i, (a, b) in enumerate(self.E)}
+        for _ in range(3):
+            incident = {}
+            for i in np.where(self.sel)[0]:
+                for a in self.E[i]:
+                    incident.setdefault(int(a), []).append(int(i))
+            improved = False
+            for x, inc in incident.items():
+                if x < self.n_peak or len(inc) != 2:
+                    continue
+                i1, i2 = inc
+                a = int(self.E[i1, 0] + self.E[i1, 1] - x)
+                b = int(self.E[i2, 0] + self.E[i2, 1] - x)
+                if a == b:
+                    continue
+                j = eset.get((min(a, b), max(a, b)))
+                if j is None or self.sel[j]:
+                    continue
+                moves = [(i1, False), (i2, False), (j, True)]
+                d = self._apply(moves)
+                m = self._metrics()
+                new = self._objective(self.length, self.covered, m)
+                if new < self.obj - 1e-9 and m[3] == 0:
+                    self.obj, self.m = new, m
+                    self.unreach = m[3]
+                    improved = True
+                    break
+                self._revert(moves, d)
+            if not improved:
+                break
+
+    def _feasible(self, length, covered, m):
+        det, excess, bridge, unreach, disconn, bridge50 = m
+        return (unreach == 0 and disconn <= 0.01
+                and covered / self.total_pop >= self.t_near - 1e-9
+                and det <= T_DET + 1e-9
+                and bridge50 <= self.cap * length + 1e-9)
+
+    def hard_polish(self):
+        """Minimise length subject to the three targets holding exactly:
+        removals / prunes / bypasses only while feasible."""
+        if not self._feasible(self.length, self.covered, self.m):
+            return
+        for _ in range(5):
+            improved = False
+            # single removals, longest first
+            for i in list(np.where(self.sel)[0][np.argsort(-self.L[self.sel])]):
+                d = self._apply([(int(i), False)])
+                m = self._metrics()
+                if self._feasible(self.length, self.covered, m):
+                    self.m = m
+                    self.unreach = m[3]
+                    self.obj = self._objective(self.length, self.covered, m)
+                    improved = True
+                else:
+                    self._revert([(int(i), False)], d)
+            if not improved:
+                break
+
+    def repair(self, max_adds=200):
+        """If a target is violated, add links with 6x penalties until
+        feasible or no addition helps."""
+        global PEN_NEAR, PEN_DET, PEN_BRIDGE, CAP_PEN
+        if self._feasible(self.length, self.covered, self.m):
+            return
+        saved = (PEN_NEAR, PEN_DET, PEN_BRIDGE, CAP_PEN)
+        PEN_NEAR, PEN_DET, PEN_BRIDGE, CAP_PEN = (saved[0] * 6, saved[1] * 6,
+                                                  saved[2] * 6, saved[3] * 6)
+        self.obj = self._objective(self.length, self.covered, self.m)
+        try:
+            self.greedy_cover(max_adds=max_adds)
+        finally:
+            PEN_NEAR, PEN_DET, PEN_BRIDGE, CAP_PEN = saved
+            self.obj = self._objective(self.length, self.covered, self.m)
 
     def split_long(self, min_len=3.2):
         """Insert a movable node in the middle of long selected links."""
@@ -621,26 +862,30 @@ class Solver:
 
 def solve(people, peaks):
     s = Solver(people, peaks)
-    # scale the search budget down on large candidate graphs so a city
-    # stays well inside the 10-minute limit on slower machines
-    scale = min(1.0, max(0.5, 3000 / len(s.E)))
-    s.greedy_cover()
+    best = [None]
+
+    def snap():
+        if s._feasible(s.length, s.covered, s.m):
+            if best[0] is None or s.length < best[0][0]:
+                best[0] = (s.length, s.T.copy(), s.E.copy(), s.sel.copy())
+    scale = min(1.0, max(0.5, 4200 / len(s.E))) * SA_MULT
+    s.greedy_cover(max_adds=250)
     s.sa(int(60000 * scale))
-    s.polish()
+    s.polish(); s.repair(); s.hard_polish(); snap()
     s.split_long()
     s.relocate(passes=3)
     s.add_gap_hubs()
-    s.greedy_cover(max_adds=120)
-    s.sa(int(25000 * scale), t0=2.5, t1=0.02)
-    s.polish()
+    s.greedy_cover(max_adds=160)
+    s.sa(int(30000 * scale), t0=2.5, t1=0.02)
+    s.polish(); s.repair(); s.hard_polish(); snap()
     s.relocate(passes=3)
     s.add_gap_hubs()
-    s.greedy_cover(max_adds=80)
-    s.sa(int(15000 * scale), t0=1.2, t1=0.02)
+    s.greedy_cover(max_adds=100)
+    s.sa(int(20000 * scale), t0=1.2, t1=0.02)
     s.polish()
     s.split_long(min_len=2.6)
     s.relocate(passes=2)
-    s.polish()
+    s.polish(); s.repair(); s.hard_polish(); snap()
     if s.m[4] > 0:  # disconnected track is not scored: drop and repair
         adj = [[] for _ in range(len(s.T))]
         for a, b in s.E[s.sel]:
@@ -660,6 +905,46 @@ def solve(people, peaks):
         s._recount()
         s.greedy_cover(max_adds=80)
         s.polish()
+
+    # guarantee every peak is connected (a disconnected counted peak
+    # scores 150): Kruskal over components with candidate links
+    for _ in range(60):
+        adj = [[] for _ in range(len(s.T))]
+        for a, b in s.E[s.sel]:
+            adj[a].append(b)
+            adj[b].append(a)
+        comp = {}
+        for start in range(s.n_peak):
+            if start in comp:
+                continue
+            stack = [start]
+            comp[start] = start
+            while stack:
+                u = stack.pop()
+                for v in adj[u]:
+                    if v not in comp:
+                        comp[v] = start
+                        stack.append(v)
+        roots = {comp[i] for i in range(s.n_peak)}
+        if len(roots) == 1:
+            break
+        best = None
+        for i in np.where(~s.sel)[0]:
+            a, b = int(s.E[i, 0]), int(s.E[i, 1])
+            ca, cb = comp.get(a), comp.get(b)
+            if ca is not None and cb is not None and ca != cb:
+                if best is None or s.L[i] < s.L[best]:
+                    best = int(i)
+        if best is None:
+            break
+        s._apply([(best, True)])
+    s._recount()
+    s.repair(); s.hard_polish()
+    snap()
+    if best[0] is not None and best[0][0] < s.length:
+        _, s.T, s.E, s.sel = best[0]
+        s._refresh_edges()
+        s._recount()
 
     # prune track not connected to the peaks (it would not be scored)
     adj = [[] for _ in range(len(s.T))]
